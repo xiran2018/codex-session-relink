@@ -14,14 +14,14 @@
 - 已对 VS Code 的 Codex 插件场景做过完整实验；
 - Python 3.11 或更高版本；
 - 无需安装第三方依赖；
-- 默认数据目录为 `/home/jing/.codex`，可通过 `CODEX_HOME` 修改。
+- 默认使用当前用户的 Codex 数据目录，可通过 `CODEX_HOME` 指定其他目录。
 
 ## 快速开始
 
 进入本目录，先执行只读诊断：
 
 ```bash
-cd /home/jing/trafficEvent/zhuanhuan
+cd <工具所在目录>
 python codex_session_repair.py status
 ```
 
@@ -56,7 +56,7 @@ python codex_session_repair.py backup
 默认保存到：
 
 ```text
-/home/jing/.codex/backups/codex-session-时间戳/
+<Codex 数据目录>/backups/codex-session-时间戳/
 ```
 
 备份包含会话正文、相关 SQLite 数据库、配置和索引文件。
@@ -87,7 +87,7 @@ python codex_session_repair.py repair --migrate-provider --yes
 
 ```bash
 python codex_session_repair.py restore \
-  /home/jing/.codex/backups/codex-session-时间戳 \
+  <备份目录> \
   --yes
 ```
 
@@ -101,7 +101,7 @@ python codex_session_repair.py restore \
 
 ```bash
 python codex_session_repair.py restore \
-  /home/jing/.codex/backups/codex-session-时间戳 \
+  <备份目录> \
   --mode exact \
   --yes
 ```
@@ -111,7 +111,7 @@ python codex_session_repair.py restore \
 ## 使用其他数据目录
 
 ```bash
-CODEX_HOME=/path/to/.codex python codex_session_repair.py status
+CODEX_HOME=<Codex 数据目录> python codex_session_repair.py status
 ```
 
 `repair`、`backup` 和 `restore` 同样支持 `CODEX_HOME`。操作前请先用 `status` 确认目录正确。
