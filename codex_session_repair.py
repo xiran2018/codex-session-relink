@@ -9,7 +9,8 @@ import argparse, json, os, shutil, sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-CODEX = Path(os.environ.get("CODEX_HOME", "/home/jing/.codex")).expanduser()
+CODEX = Path(os.environ.get("CODEX_HOME", Path.home()/".codex")).expanduser()
+ROLLOUT_DIRS = ("sessions", "archived_sessions")
 
 def stamp(): return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 def unused_path(path):
@@ -89,8 +90,8 @@ def backup(dest=None):
         for pat in ("state_*.sqlite","logs_*.sqlite","goals_*.sqlite","memories_*.sqlite"):
             names.update(p.name for p in CODEX.glob(pat))
         files=[n for n in names if (CODEX/n).is_file()]
-        has_sessions=(CODEX/"sessions").is_dir()
-        if not files and not has_sessions:
+        rollout_dirs=[name for name in ROLLOUT_DIRS if (CODEX/name).is_dir()]
+        if not files and not rollout_dirs:
             raise SystemExit(f"Codex 数据目录中未发现可备份的会话数据：{CODEX}")
         for n in names:
             src=CODEX/n
@@ -105,8 +106,9 @@ def backup(dest=None):
                     if source is not None: source.close()
                 shutil.copymode(src,dest/n)
             else: shutil.copy2(src,dest/n)
-        if (CODEX/"sessions").is_dir(): shutil.copytree(CODEX/"sessions",dest/"sessions")
-        (dest/"manifest.json").write_text(json.dumps({"format_version":2,"created":stamp(),"source":str(CODEX)},indent=2))
+        for name in rollout_dirs:
+            shutil.copytree(CODEX/name,dest/name)
+        (dest/"manifest.json").write_text(json.dumps({"format_version":3,"created":stamp(),"source":str(CODEX)},indent=2))
         validate_backup(dest)
     except Exception:
         shutil.rmtree(dest,ignore_errors=True)
@@ -122,9 +124,10 @@ def validate_backup(src):
             if result!="ok": errors.append(f"{p.name}: integrity_check={result}")
             checked["databases"]+=1
         except Exception as e: errors.append(f"{p.name}: {e}")
-    sessions=src/"sessions"
-    if sessions.is_dir():
-        for p in sessions.rglob("*.jsonl"):
+    for name in ROLLOUT_DIRS:
+        rollout_root=src/name
+        if not rollout_root.is_dir(): continue
+        for p in rollout_root.rglob("*.jsonl"):
             line_no=0
             try:
                 with p.open("rb") as f:
@@ -149,11 +152,11 @@ def append_safe_copy(src, dst):
     shutil.copy2(src,conflict)
     return "conflict"
 
-def merge_sessions(src):
+def merge_rollouts(src, destination):
     counts={"copied":0,"preserved":0,"extended":0,"conflict":0}
     if not src.is_dir(): return counts
     for p in src.rglob("*"):
-        if p.is_file(): counts[append_safe_copy(p,CODEX/"sessions"/p.relative_to(src))]+=1
+        if p.is_file(): counts[append_safe_copy(p,CODEX/destination/p.relative_to(src))]+=1
     return counts
 
 def merge_database(src, dst, tables):
@@ -193,11 +196,12 @@ def merge_database(src, dst, tables):
 
 def exact_restore(src):
     """Restore one coherent snapshot, replacing (not mixing) session trees."""
-    session_src=src/"sessions"
-    if session_src.is_dir():
-        staged=unused_path(CODEX/f"sessions.restore-{stamp()}")
-        shutil.copytree(session_src,staged)
-        current=CODEX/"sessions"; retired=unused_path(CODEX/f"sessions.pre-restore-{stamp()}")
+    for name in ROLLOUT_DIRS:
+        rollout_src=src/name
+        if not rollout_src.is_dir(): continue
+        staged=unused_path(CODEX/f"{name}.restore-{stamp()}")
+        shutil.copytree(rollout_src,staged)
+        current=CODEX/name; retired=unused_path(CODEX/f"{name}.pre-restore-{stamp()}")
         moved=False
         try:
             if current.exists(): os.replace(current,retired); moved=True
@@ -216,7 +220,63 @@ def exact_restore(src):
             for suffix in ("-wal","-shm"):
                 sidecar=CODEX/(p.name+suffix)
                 if sidecar.exists(): sidecar.unlink()
-def repair(migrate_provider=False, confirmed=False):
+
+def stage_rollout_provider(path, provider):
+    staged=unused_path(path.with_name(path.name+".provider-migrate-tmp"))
+    found=False
+    try:
+        with path.open("rb") as source, staged.open("wb") as target:
+            for line in source:
+                if not found:
+                    try:
+                        record=json.loads(line)
+                    except json.JSONDecodeError:
+                        record=None
+                    if isinstance(record, dict) and record.get("type")=="session_meta":
+                        payload=record.get("payload")
+                        if not isinstance(payload, dict):
+                            raise RuntimeError(f"session_meta 缺少 payload：{path}")
+                        payload["model_provider"]=provider
+                        newline=b"\r\n" if line.endswith(b"\r\n") else b"\n" if line.endswith(b"\n") else b""
+                        target.write(json.dumps(record,ensure_ascii=False,separators=(",", ":")).encode()+newline)
+                        found=True
+                        continue
+                target.write(line)
+        if not found: raise RuntimeError(f"rollout 中未找到 session_meta：{path}")
+        shutil.copymode(path,staged)
+        return staged
+    except Exception:
+        if staged.exists(): staged.unlink()
+        raise
+
+def deep_migrate_rollouts(con, backup_dir, provider):
+    rows=con.execute("select id, rollout_path from threads where model_provider<>?",(provider,)).fetchall()
+    rollout_roots=[(name,(CODEX/name).resolve()) for name in ROLLOUT_DIRS]
+    staged=[]
+    try:
+        for thread_id, rollout_path in rows:
+            if not rollout_path: raise RuntimeError(f"线程 {thread_id} 没有关联 rollout_path")
+            path=Path(rollout_path).expanduser().resolve()
+            location=None
+            for root_name,root in rollout_roots:
+                try:
+                    location=(root_name,path.relative_to(root)); break
+                except ValueError: pass
+            if location is None:
+                allowed="、".join(str(root) for _,root in rollout_roots)
+                raise RuntimeError(f"线程 {thread_id} 的 rollout 不在允许的会话目录（{allowed}）：{path}")
+            root_name,relative=location
+            snapshot=backup_dir/root_name/relative
+            if not path.is_file() or not snapshot.is_file():
+                raise RuntimeError(f"线程 {thread_id} 的 rollout 或备份不存在：{path}")
+            staged.append((path,snapshot,stage_rollout_provider(path,provider)))
+        return staged
+    except Exception:
+        for _,_,tmp in staged:
+            if tmp.exists(): tmp.unlink()
+        raise
+
+def repair(migrate_provider=False, deep_migrate=False, confirmed=False):
     if not confirmed: raise SystemExit("修复会更新当前状态库。请先完全退出 VS Code/Codex，再附加 --yes。")
     states=state_databases()
     if not states: raise SystemExit("未找到 state_*.sqlite")
@@ -225,7 +285,7 @@ def repair(migrate_provider=False, confirmed=False):
     tables={r[0] for r in probe.execute("select name from sqlite_master where type='table'")}
     probe.close()
     if "threads" not in tables: raise SystemExit(f"状态库缺少 threads 表：{db}")
-    b=backup(); con=sqlite3.connect(db); fixed=changed_provider=0
+    b=backup(); con=sqlite3.connect(db); fixed=changed_provider=0; replaced=[]; staged=[]
     current=provider_info()["provider"]
     if current=="(default/openai)": current="openai"
     try:
@@ -241,16 +301,26 @@ def repair(migrate_provider=False, confirmed=False):
         # Provider is provenance used when resuming a thread. Rewriting it can
         # make an old OAuth/API thread use an incompatible backend, so this is
         # an explicit opt-in operation rather than part of normal index repair.
-        if migrate_provider and "model_provider" in cols:
+        if (migrate_provider or deep_migrate) and "model_provider" in cols:
+            if deep_migrate:
+                staged=deep_migrate_rollouts(con,b,current)
+                for path,snapshot,tmp in staged:
+                    os.replace(tmp,path); replaced.append((path,snapshot))
             cur=con.execute("update threads set model_provider=? where model_provider<>?",(current,current))
             changed_provider=cur.rowcount
         check=con.execute("pragma integrity_check").fetchone()[0]
         if check!="ok": raise RuntimeError(f"状态库完整性检查失败：{check}")
         con.commit()
     except Exception:
+        for path,snapshot in reversed(replaced):
+            shutil.copy2(snapshot,path)
+        for _,_,tmp in staged:
+            if tmp.exists(): tmp.unlink()
         con.rollback(); raise
     finally: con.close()
-    migration=f"，迁移到当前 Provider ({current}) {changed_provider} 条" if migrate_provider else "，保留原 Provider 关联"
+    for _,_,tmp in staged:
+        if tmp.exists(): tmp.unlink()
+    migration=f"，深层迁移到当前 Provider ({current}) {changed_provider} 条并更新 rollout" if deep_migrate else f"，迁移到当前 Provider ({current}) {changed_provider} 条" if migrate_provider else "，保留原 Provider 关联"
     print(f"Backup: {b}\n修复完成：状态库 {db.name}，补全可见索引 {fixed} 条{migration}，完整性 {check}。\n请完全退出并重启 VS Code 后检查 Codex 历史。")
 def restore(src, confirmed=False, mode="merge"):
     if not confirmed: raise SystemExit("恢复会覆盖当前状态库。请先完全退出 VS Code/Codex，再附加 --yes。")
@@ -260,20 +330,24 @@ def restore(src, confirmed=False, mode="merge"):
     recovery=backup()
     if mode=="exact":
         exact_restore(src); print(f"已精确回滚 {src}（验证 {checked}）。恢复前状态保存在 {recovery}"); return
-    sessions=merge_sessions(src/"sessions")
+    rollouts={name:merge_rollouts(src/name,name) for name in ROLLOUT_DIRS if (src/name).is_dir()}
     dbs={}
     for p in src.glob("state_*.sqlite"):
         dbs[p.name]=merge_database(p,CODEX/p.name,("threads","thread_dynamic_tools","thread_spawn_edges"))
     for p in src.glob("goals_*.sqlite"):
         dbs[p.name]=merge_database(p,CODEX/p.name,("thread_goals","thread_goal_continuation_deferrals"))
-    print(json.dumps({"mode":"merge","source":str(src),"validated":checked,"pre_restore_backup":str(recovery),"sessions":sessions,"databases":dbs},ensure_ascii=False,indent=2))
+    result={"mode":"merge","source":str(src),"validated":checked,"pre_restore_backup":str(recovery),
+            "sessions":rollouts.get("sessions",{}),"databases":dbs}
+    if "archived_sessions" in rollouts: result["archived_sessions"]=rollouts["archived_sessions"]
+    print(json.dumps(result,ensure_ascii=False,indent=2))
 def main():
     ap=argparse.ArgumentParser(description=__doc__); sub=ap.add_subparsers(dest="cmd",required=True)
     sub.add_parser("status",help="识别 Provider、认证方式和状态库")
     sub.add_parser("backup",help="创建完整会话备份")
     p=sub.add_parser("repair",help="自动备份后修复会话可见索引")
     group=p.add_mutually_exclusive_group()
-    group.add_argument("--migrate-provider",action="store_true",help="高风险：把所有旧线程关联到当前 Provider")
+    group.add_argument("--migrate-provider",action="store_true",help="高风险：只把状态库中的旧线程关联到当前 Provider")
+    group.add_argument("--deep-migrate-provider",action="store_true",help="更高风险：同时更新状态库和 rollout 的 session_meta Provider")
     group.add_argument("--keep-provider",action="store_true",help=argparse.SUPPRESS)
     p.add_argument("--yes",action="store_true",help="确认已退出所有 VS Code/Codex 进程")
     r=sub.add_parser("restore",help="从备份目录恢复（须先退出 VS Code/Codex）"); r.add_argument("directory"); r.add_argument("--yes",action="store_true")
@@ -281,6 +355,6 @@ def main():
     a=ap.parse_args()
     if a.cmd=="status": report()
     elif a.cmd=="backup": print(backup())
-    elif a.cmd=="repair": repair(a.migrate_provider,a.yes)
+    elif a.cmd=="repair": repair(a.migrate_provider,a.deep_migrate_provider,a.yes)
     else: restore(a.directory,a.yes,a.mode)
 if __name__=="__main__": main()

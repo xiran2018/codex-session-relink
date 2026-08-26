@@ -59,7 +59,7 @@ python codex_session_repair.py backup
 <Codex 数据目录>/backups/codex-session-时间戳/
 ```
 
-备份包含会话正文、相关 SQLite 数据库、配置和索引文件。
+备份包含活动与归档会话正文、相关 SQLite 数据库、配置和索引文件。
 
 > 备份中的 `auth.json` 可能包含密钥或 Token，请勿分享或提交备份目录。
 
@@ -73,13 +73,23 @@ python codex_session_repair.py repair --yes
 
 该命令会先自动备份，再修复版本号最高的 `state_*.sqlite`。
 
-只有标准修复无效，并且确认 Codex 按 Provider 过滤历史时，才考虑：
+只有标准修复无效，并且确认 Codex 按 Provider 过滤历史时，才考虑普通 Provider 迁移：
 
 ```bash
 python codex_session_repair.py repair --migrate-provider --yes
 ```
 
-此操作会把旧会话关联到当前 Provider，可能导致旧会话改用不兼容的后端，风险较高。
+此操作只修改状态库中的 Provider 关联。它可能暂时让历史会话显示出来，但 VS Code/Codex 退出后可能根据 rollout 元数据重建索引，使修改失效。
+
+如果确认要把旧会话持久迁移到当前 Provider，可以使用深层迁移：
+
+```bash
+python codex_session_repair.py repair --deep-migrate-provider --yes
+```
+
+深层迁移会在自动备份后，同时更新状态库和每个待迁移 rollout JSONL 首条 `session_meta` 中的 Provider。活动会话和已归档会话（分别位于 `sessions/` 与 `archived_sessions/`）都会纳入备份和迁移。所有文件和数据库校验通过后才提交；遇到缺失 rollout、路径不在这两个会话目录或格式异常时会停止。该操作可能使旧会话改用不兼容的后端，只应在确认目标 Provider 能够继续该会话时使用。
+
+`--migrate-provider` 与 `--deep-migrate-provider` 互斥；两种迁移都要求先完全退出 VS Code/Codex，并且都会创建恢复前备份。
 
 ### 从备份恢复
 
@@ -157,7 +167,7 @@ codex resume --all
 1. 是否完全退出并重新启动了 VS Code；
 2. `status` 中的 `codex_home` 是否正确；
 3. `threads_count` 和 `visible_threads` 是否大于零；
-4. `sessions/` 中是否存在 `.jsonl` 会话文件；
+4. `sessions/` 或 `archived_sessions/` 中是否存在 `.jsonl` 会话文件；
 5. 使用远程开发、容器或 SSH 时，是否在扩展实际运行的环境中执行了工具。
 
 ### `repair`、`restore`、`resume` 和 `fork` 有什么区别？
